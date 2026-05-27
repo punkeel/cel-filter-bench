@@ -88,7 +88,7 @@ pub enum Key {
     Int(i64),
     Uint(u64),
     Bool(bool),
-    String(Arc<String>),
+    String(Arc<str>),
 }
 
 impl From<CelMapKey> for Key {
@@ -108,7 +108,7 @@ impl From<Key> for CelMapKey {
             Key::Int(i) => CelMapKey::from(i),
             Key::Uint(u) => CelMapKey::from(u),
             Key::Bool(b) => CelMapKey::from(b),
-            Key::String(s) => CelMapKey::from(s.as_str()),
+            Key::String(s) => CelMapKey::from(s.as_ref()),
         }
     }
 }
@@ -133,7 +133,7 @@ impl AsKeyRef for Key {
             Key::Int(i) => KeyRef::Int(*i),
             Key::Uint(u) => KeyRef::Uint(*u),
             Key::Bool(b) => KeyRef::Bool(*b),
-            Key::String(s) => KeyRef::String(s.as_str()),
+            Key::String(s) => KeyRef::String(&**s),
         }
     }
 }
@@ -187,13 +187,13 @@ impl From<String> for Key {
 
 impl From<Arc<String>> for Key {
     fn from(v: Arc<String>) -> Self {
-        Key::String(v)
+        Key::String(v.as_str().into())
     }
 }
 
 impl<'a> From<&'a str> for Key {
     fn from(v: &'a str) -> Self {
-        Key::String(Arc::new(v.into()))
+        Key::String(v.into())
     }
 }
 
@@ -276,7 +276,7 @@ impl<'a> TryFrom<&'a Value> for KeyRef<'a> {
         match value {
             Value::Int(v) => Ok(KeyRef::Int(*v)),
             Value::UInt(v) => Ok(KeyRef::Uint(*v)),
-            Value::String(v) => Ok(KeyRef::String(v.as_str())),
+            Value::String(v) => Ok(KeyRef::String(&**v)),
             Value::Bool(v) => Ok(KeyRef::Bool(*v)),
             _ => Err(value.clone()),
         }
@@ -539,7 +539,7 @@ pub enum Value {
     Int(i64),
     UInt(u64),
     Float(f64),
-    String(Arc<String>),
+    String(Arc<str>),
     Bytes(Arc<Vec<u8>>),
     Bool(bool),
     #[cfg(feature = "chrono")]
@@ -860,8 +860,8 @@ impl TryFrom<&dyn Val> for Value {
             Kind::Double => Ok(Value::Float(
                 *v.downcast_ref::<CelDouble>().unwrap().inner(),
             )),
-            Kind::String => Ok(Value::String(Arc::new(
-                v.downcast_ref::<CelString>().unwrap().inner().to_string(),
+            Kind::String => Ok(Value::String(Arc::from(
+                v.downcast_ref::<CelString>().unwrap().inner(),
             ))),
             Kind::NullType => Ok(Value::Null),
             Kind::Bytes => Ok(Value::Bytes(Arc::new(
@@ -949,7 +949,7 @@ impl TryFrom<Value> for Box<dyn Val> {
             Value::Int(i) => Ok(Box::new(CelInt::from(i))),
             Value::UInt(u) => Ok(Box::new(CelUInt::from(u))),
             Value::Float(f) => Ok(Box::new(CelDouble::from(f))),
-            Value::String(s) => Ok(Box::new(CelString::from(s.as_str()))),
+            Value::String(s) => Ok(Box::new(CelString::from(s.as_ref()))),
             Value::Null => Ok(Box::new(CelNull)),
             Value::Bytes(b) => Ok(Box::new(CelBytes::from(b.as_slice().to_vec()))),
             #[cfg(feature = "chrono")]
@@ -1060,16 +1060,26 @@ impl Value {
                             };
                         }
                         operators::EQUALS => {
-                            return Ok(bool(
-                                Value::resolve_val(&call.args[0], ctx)?
-                                    .eq(&Value::resolve_val(&call.args[1], ctx)?),
-                            ))
+                            let lhs = Value::resolve_val(&call.args[0], ctx)?;
+                            let rhs = Value::resolve_val(&call.args[1], ctx)?;
+                            if let (Some(l), Some(r)) = (lhs.downcast_ref::<CelInt>(), rhs.downcast_ref::<CelInt>()) {
+                                return Ok(bool(l.inner() == r.inner()));
+                            }
+                            if let (Some(l), Some(r)) = (lhs.downcast_ref::<CelString>(), rhs.downcast_ref::<CelString>()) {
+                                return Ok(bool(l.inner() == r.inner()));
+                            }
+                            return Ok(bool(lhs.eq(&rhs)));
                         }
                         operators::NOT_EQUALS => {
-                            return Ok(bool(
-                                Value::resolve_val(&call.args[0], ctx)?
-                                    .ne(&Value::resolve_val(&call.args[1], ctx)?),
-                            ))
+                            let lhs = Value::resolve_val(&call.args[0], ctx)?;
+                            let rhs = Value::resolve_val(&call.args[1], ctx)?;
+                            if let (Some(l), Some(r)) = (lhs.downcast_ref::<CelInt>(), rhs.downcast_ref::<CelInt>()) {
+                                return Ok(bool(l.inner() != r.inner()));
+                            }
+                            if let (Some(l), Some(r)) = (lhs.downcast_ref::<CelString>(), rhs.downcast_ref::<CelString>()) {
+                                return Ok(bool(l.inner() != r.inner()));
+                            }
+                            return Ok(bool(lhs.ne(&rhs)));
                         }
                         operators::INDEX | operators::OPT_INDEX => {
                             let mut is_optional = call.func_name == operators::OPT_INDEX;
@@ -1155,6 +1165,13 @@ impl Value {
                         operators::ADD => {
                             let lhs = Value::resolve_val(&call.args[0], ctx)?;
                             let rhs = Value::resolve_val(&call.args[1], ctx)?;
+                            if let (Some(l), Some(r)) = (lhs.downcast_ref::<CelInt>(), rhs.downcast_ref::<CelInt>()) {
+                                let result: CelInt = l.inner().checked_add(*r.inner())
+                                    .ok_or_else(|| ExecutionError::Overflow("add", Value::Int(*l.inner()), Value::Int(*r.inner())))?
+                                    .into();
+                                let result: Box<dyn Val> = Box::new(result);
+                                return Ok(Cow::Owned(result));
+                            }
                             return Ok(Cow::Owned(
                                 lhs.as_ref()
                                     .as_adder()
@@ -1236,6 +1253,9 @@ impl Value {
                         operators::LESS => {
                             let lhs = Value::resolve_val(&call.args[0], ctx)?;
                             let rhs = Value::resolve_val(&call.args[1], ctx)?;
+                            if let (Some(l), Some(r)) = (lhs.downcast_ref::<CelInt>(), rhs.downcast_ref::<CelInt>()) {
+                                return Ok(bool(l.inner() < r.inner()));
+                            }
                             return Ok(bool(
                                 lhs.as_comparer()
                                     .ok_or(ExecutionError::NoSuchOverload)?
@@ -1246,6 +1266,9 @@ impl Value {
                         operators::LESS_EQUALS => {
                             let lhs = Value::resolve_val(&call.args[0], ctx)?;
                             let rhs = Value::resolve_val(&call.args[1], ctx)?;
+                            if let (Some(l), Some(r)) = (lhs.downcast_ref::<CelInt>(), rhs.downcast_ref::<CelInt>()) {
+                                return Ok(bool(l.inner() <= r.inner()));
+                            }
                             return if lhs
                                 .as_comparer()
                                 .ok_or(ExecutionError::NoSuchOverload)?
@@ -1260,6 +1283,9 @@ impl Value {
                         operators::GREATER => {
                             let lhs = Value::resolve_val(&call.args[0], ctx)?;
                             let rhs = Value::resolve_val(&call.args[1], ctx)?;
+                            if let (Some(l), Some(r)) = (lhs.downcast_ref::<CelInt>(), rhs.downcast_ref::<CelInt>()) {
+                                return Ok(bool(l.inner() > r.inner()));
+                            }
                             return Ok(bool(
                                 lhs.as_comparer()
                                     .ok_or(ExecutionError::NoSuchOverload)?
@@ -1270,6 +1296,9 @@ impl Value {
                         operators::GREATER_EQUALS => {
                             let lhs = Value::resolve_val(&call.args[0], ctx)?;
                             let rhs = Value::resolve_val(&call.args[1], ctx)?;
+                            if let (Some(l), Some(r)) = (lhs.downcast_ref::<CelInt>(), rhs.downcast_ref::<CelInt>()) {
+                                return Ok(bool(l.inner() >= r.inner()));
+                            }
                             return if lhs
                                 .as_comparer()
                                 .ok_or(ExecutionError::NoSuchOverload)?
@@ -1283,6 +1312,29 @@ impl Value {
                         }
                         operators::IN => {
                             let lhs = Value::resolve_val(&call.args[0], ctx)?;
+                            // Fast path: rhs is a list literal, avoid creating the list container
+                            if let Expr::List(list_expr) = &call.args[1].expr {
+                                for (idx, element) in list_expr.elements.iter().enumerate() {
+                                    if list_expr.optional_indices.contains(&idx) {
+                                        let rhs = Value::resolve_val(element, ctx)?;
+                                        if let Some(opt_val) = rhs.downcast_ref::<CelOptional>() {
+                                            if let Some(v) = opt_val.inner() {
+                                                if lhs.eq(&Cow::Borrowed(v)) {
+                                                    return Ok(bool(true));
+                                                }
+                                            }
+                                        } else if lhs.eq(&rhs) {
+                                            return Ok(bool(true));
+                                        }
+                                    } else {
+                                        let rhs = Value::resolve_val(element, ctx)?;
+                                        if lhs.eq(&rhs) {
+                                            return Ok(bool(true));
+                                        }
+                                    }
+                                }
+                                return Ok(bool(false));
+                            }
                             let rhs = Value::resolve_val(&call.args[1], ctx)?;
                             return if let Some(container) = rhs.as_container() {
                                 Ok(bool(container.contains(lhs.as_ref())?))
@@ -1321,13 +1373,14 @@ impl Value {
                 }
                 match &call.target {
                     None => {
-                        // TODO: Optimize for the 1 and 2 arg cases and avoid the Vec altogether
-                        let args: Result<Vec<Cow<dyn Val>>, ExecutionError> = call
-                            .args
-                            .iter()
-                            .map(|a| Value::resolve_val(a, ctx))
-                            .collect();
-                        let args = args?;
+                        let mut args = Vec::with_capacity(call.args.len());
+                        for a in &call.args {
+                            args.push(Value::resolve_val(a, ctx)?);
+                        }
+                        // FAST PATH: resolved function pointer from compile-time overload resolution
+                        if let Some(op) = call.resolved_op {
+                            return op(args);
+                        }
                         if let Some(op) = ctx.env().find_overload(&call.func_name, &args) {
                             return op(args);
                         }
@@ -1339,12 +1392,10 @@ impl Value {
                         Ok(Cow::<dyn Val>::Owned(TryInto::<Box<dyn Val>>::try_into(v)?))
                     }
                     Some(target) => {
-                        let args: Result<Vec<Cow<dyn Val>>, ExecutionError> = call
-                            .args
-                            .iter()
-                            .map(|a| Value::resolve_val(a, ctx))
-                            .collect();
-                        let args = args?;
+                        let mut args = Vec::with_capacity(1 + call.args.len());
+                        for a in &call.args {
+                            args.push(Value::resolve_val(a, ctx)?);
+                        }
                         let qualified_func = match &target.expr {
                             Expr::Ident(prefix) => {
                                 let qualified_name = format!("{prefix}.{}", &call.func_name);
@@ -1360,6 +1411,10 @@ impl Value {
                                 let target = Value::resolve_val(target, ctx)?;
                                 let mut args = args;
                                 args.insert(0, target);
+                                // FAST PATH: resolved member function pointer
+                                if let Some(op) = call.resolved_op {
+                                    return op(args);
+                                }
                                 if let Some(op) =
                                     ctx.env().find_member_overload(&call.func_name, &args)
                                 {
@@ -1548,8 +1603,12 @@ impl Value {
     }
 }
 
+static CEL_TRUE: LazyLock<CelBool> = LazyLock::new(|| true.into());
+static CEL_FALSE: LazyLock<CelBool> = LazyLock::new(|| false.into());
+
 fn bool<'a>(boolean: bool) -> Cow<'a, dyn Val> {
-    Cow::<dyn Val>::Owned(Box::new(CelBool::from(boolean)))
+    let val: &dyn Val = if boolean { &*CEL_TRUE } else { &*CEL_FALSE };
+    Cow::Borrowed(val)
 }
 
 fn try_bool(val: Result<Cow<dyn Val>, ExecutionError>) -> Result<bool, ExecutionError> {
@@ -1596,11 +1655,11 @@ impl ops::Add<Value> for Value {
 
                 Ok(Value::List(l))
             }
-            (Value::String(mut l), Value::String(r)) => {
-                // If this is the only reference to `l`, we can append to it in place.
-                // `l` is replaced with a clone otherwise.
-                Arc::make_mut(&mut l).push_str(&r);
-                Ok(Value::String(l))
+            (Value::String(l), Value::String(r)) => {
+                // Arc<str> is unsized, so must copy to String for concatenation.
+                let mut s = (*l).to_string();
+                s.push_str(&r);
+                Ok(Value::String(s.into()))
             }
             #[cfg(feature = "chrono")]
             (Value::Duration(l), Value::Duration(r)) => l
@@ -1959,15 +2018,15 @@ mod tests {
     fn reference_to_value() {
         let test = "example".to_string();
         let direct: Value = test.as_str().into();
-        assert_eq!(direct, Value::String(Arc::new(String::from("example"))));
+        assert_eq!(direct, Value::String(Arc::from("example")));
 
         let vec = vec![test.as_str()];
         let indirect: Value = vec.into();
         assert_eq!(
             indirect,
-            Value::List(Arc::new(vec![Value::String(Arc::new(String::from(
+            Value::List(Arc::new(vec![Value::String(Arc::from(
                 "example"
-            )))]))
+            ))]))
         );
     }
 
@@ -2147,7 +2206,7 @@ mod tests {
             ctx.add_function("myFn", my_fn);
             let prog = Program::compile("mine.myFn()").unwrap();
             assert_eq!(
-                Ok(Value::String(Arc::new("value".into()))),
+                Ok(Value::String("value".into())),
                 prog.execute(&ctx)
             );
         }
@@ -2336,7 +2395,7 @@ mod tests {
             assert_eq!(
                 Value::resolve(&expr, &ctx),
                 Ok(Value::Opaque(Arc::new(OptionalValue::of(Value::String(
-                    Arc::new("value".to_string())
+                    Arc::from("value"),
                 )))))
             );
 
@@ -2347,7 +2406,7 @@ mod tests {
             assert_eq!(
                 Value::resolve(&expr, &ctx),
                 Ok(Value::Opaque(Arc::new(OptionalValue::of(Value::String(
-                    Arc::new("value".to_string())
+                    Arc::from("value"),
                 )))))
             );
 
@@ -2366,7 +2425,7 @@ mod tests {
                 .expect("Must parse");
             assert_eq!(
                 Value::resolve(&expr, &ctx),
-                Ok(Value::String(Arc::new("value".to_string())))
+                Ok(Value::String(Arc::from("value")))
             );
 
             let expr = Parser::default()
@@ -2375,7 +2434,7 @@ mod tests {
                 .expect("Must parse");
             assert_eq!(
                 Value::resolve(&expr, &ctx),
-                Ok(Value::String(Arc::new("default".to_string())))
+                Ok(Value::String(Arc::from("default")))
             );
 
             let mut map_ctx = Context::default();
@@ -2679,7 +2738,7 @@ mod tests {
             );
             let program = Program::compile("cel.MyStruct { some: 'value' }.some").unwrap();
             let value = program.execute(&Context::with_env(env.into())).unwrap();
-            assert_eq!(value, Value::String(Arc::new("value".to_owned())));
+            assert_eq!(value, Value::String(Arc::from("value")));
         }
 
         #[test]
@@ -2709,7 +2768,7 @@ mod tests {
             );
             let program = Program::compile("cel.MyStruct { some: 'value' }.here").unwrap();
             let result = program.execute(&Context::with_env(env.into()));
-            assert_eq!(result, Ok(Value::String(Arc::new(String::from("yes")))));
+            assert_eq!(result, Ok(Value::String(Arc::from("yes"))));
         }
 
         #[test]
@@ -2723,7 +2782,7 @@ mod tests {
             let program =
                 Program::compile("cel.MyStruct { some: 'value', here: 'totally' }.here").unwrap();
             let result = program.execute(&Context::with_env(env.into()));
-            assert_eq!(result, Ok(Value::String(Arc::new(String::from("totally")))));
+            assert_eq!(result, Ok(Value::String(Arc::from("totally"))));
         }
 
         #[test]
@@ -2822,7 +2881,7 @@ mod tests {
 
             let program = Program::compile("my_var.name + ' ' + string(my_var.value)").unwrap();
             let result = program.execute(&context).unwrap();
-            assert_eq!(result, Value::String(Arc::new("test 42".to_owned())));
+            assert_eq!(result, Value::String(Arc::from("test 42")));
         }
     }
 }

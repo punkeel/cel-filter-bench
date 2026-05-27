@@ -9,7 +9,10 @@ mod macros;
 pub mod common;
 pub mod context;
 mod env;
+pub mod fast;
+pub mod function_handle;
 pub mod parser;
+pub mod vm;
 
 pub use common::ast::IdedExpr;
 use common::ast::SelectExpr;
@@ -175,8 +178,37 @@ impl Program {
             .map(|expression| Program { expression })
     }
 
+    /// Compile and resolve function handles using the given environment.
+    /// This enables O(1) function dispatch at runtime for stdlib calls
+    /// with known argument types.
+    pub fn compile_with_env(source: &str, env: &Env) -> Result<Program, ParseErrors> {
+        let parser = Parser::default();
+        let mut expression = parser.parse(source)?;
+        let resolver = crate::function_handle::FunctionResolver::new(env);
+        crate::function_handle::resolve_ast(&mut expression, &resolver);
+        Ok(Program { expression })
+    }
+
     pub fn execute(&self, context: &Context) -> ResolveResult {
         Value::resolve(&self.expression, context)
+    }
+
+    /// Evaluate the expression, trying the compiled filter tree first
+    /// for boolean expressions, then falling back to the AST interpreter.
+    pub fn execute_fast(&self, context: &Context) -> ResolveResult {
+        if let Ok(compiled) = vm::compile_filter_tree(&self.expression) {
+            let vars = compiled.bind_vars(context);
+            // Safety: bind_vars extracts values from the context with correct types.
+            Ok(Value::Bool(unsafe { compiled.filter.eval_fast(&vars) }))
+        } else {
+            self.execute(context)
+        }
+    }
+
+    /// Compile the expression into a filter tree for fast boolean evaluation.
+    /// Returns None if the expression can't be compiled to a tree (e.g. non-boolean).
+    pub fn compile_tree(&self) -> Option<vm::filter_tree_compiler::CompiledFilterTree> {
+        vm::compile_filter_tree(&self.expression).ok()
     }
 
     /// Returns the variables and functions referenced by the CEL program

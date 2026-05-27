@@ -1,3 +1,7 @@
-/target
-Cargo.lock
-dhat-heap.json
+target/
+.criterion/
+*.swp
+*.swo
+__pycache__/
+*.pyc
+.DS_Store

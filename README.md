@@ -1,55 +1,66 @@
-# Common Expression Language (Rust)
+# CEL Filter Bench
 
-[![Rust](https://github.com/cel-rust/cel-rust/actions/workflows/rust.yml/badge.svg)](https://github.com/cel-rust/cel-rust/actions/workflows/rust.yml)
+Reproducible benchmarks for CEL expression optimization — comparing cel-rust's AST interpreter, filter tree compiler, and Cloudflare's wirefilter on ARM64 and x86-64.
 
-The [Common Expression Language (CEL)](https://github.com/google/cel-spec) is a non-Turing complete language designed
-for simplicity, speed, safety, and
-portability. CEL's C-like syntax looks nearly identical to equivalent expressions in C++, Go, Java, and TypeScript. CEL
-is ideal for lightweight expression evaluation when a fully sandboxed scripting language is too resource intensive.
+## Quick start
 
-```java
-// Check whether a resource name starts with a group name.
-resource.name.startsWith("/groups/" + auth.claims.group)
+```bash
+cargo run --release --example comprehensive_bench
 ```
 
-```go
-// Determine whether the request is in the permitted time window.
-request.time - resource.age < duration("24h")
+Takes ~30 seconds. Output includes:
+
+- **Table 1**: Full results — AST vs FilterTree (no schema) vs Schema vs Wirefilter
+- **Table 2**: Speedup vs AST
+- **Table 3**: Optimization layer breakdown (dispatch cost, typed arrays, closures)
+- **Cost-benefit analysis**: compile time, code size, unsafe blocks
+- **Verdict**: winner per expression pattern
+
+## Requirements
+
+- Rust 1.75+ (tested with 1.97 nightly)
+- No external dependencies — wirefilter is fetched and compiled automatically
+
+## Optimizations benchmarked
+
+| # | Optimization | API change? | Impact |
+|:-:|:-------------|:-----------:|:-------|
+| 1 | Regex cache | No | 3000× on regex queries |
+| 2 | Aho-Corasick merge | No | 2-4× multi-pattern contains |
+| 3 | FilterNode enum | No | Prerequisite (0% perf, -600 lines) |
+| 4 | Closure dispatch | No | 2× on hot path |
+| 5 | Typed arrays | Internal | Prerequisite for closures |
+| 6 | Schema API | **Yes** | **25× overall** |
+
+## Architecture
+
+Results on two architectures:
+
+| Metric | ARM64 Neoverse N1 | x86-64 Ryzen 9900X |
+|:-------|:-----------------:|:------------------:|
+| AST weighted | 74.7 ns | 51.6 ns |
+| Schema+closure | **4.5 ns** | **2.0 ns** |
+| Wirefilter | 6.7 ns | 2.9 ns |
+| Speedup vs AST | 16.6× | 25.4× |
+
+## Charts
+
+```bash
+pip install matplotlib numpy
+python3 examples/generate_charts.py
+python3 examples/generate_charts.py --dark   # dark mode
 ```
 
-```typescript
-// Check whether all resource names in a list match a given filter.
-auth.claims.email_verified && resources.all(r, r.startsWith(auth.claims.email))
-```
+## Reproducibility
 
-## Getting Started
+- Cargo.lock pins exact dependency versions
+- Hardware info printed at top of each run
+- Same LTO settings used for all crates
+- Both eval-only and full-API results shown
+- Weighted composite using real-world filter rule frequencies
 
-Add `cel` to your `Cargo.toml`:
+## Related
 
-```toml
-[dependencies]
-cel = "0.13.0"
-```
-
-Create and execute a simple CEL expression:
-
-```rust
-use cel::{Context, Program};
-
-fn main() {
-    let program = Program::compile("add(2, 3) == 5").unwrap();
-    let mut context = Context::default();
-    context.add_function("add", |a: i64, b: i64| a + b);
-    let value = program.execute(&context).unwrap();
-    assert_eq!(value, true.into());
-}
-```
-
-### Examples
-
-Check out these other examples to learn how to use this library:
-
-- [Simple](./example/src/simple.rs) - A simple example of how to use the library.
-- [Variables](./example/src/variables.rs) - Passing variables and using them in your program.
-- [Functions](./example/src/functions.rs) - Defining and using custom functions in your program.
-- [Concurrent Execution](./example/src/threads.rs) - Executing the same program concurrently.
+- [cel-rust](https://github.com/cel-rust/cel-rust) — the upstream CEL implementation
+- [wirefilter](https://github.com/cloudflare/wirefilter) — Cloudflare's filter engine
+- [Blog post](https://punkeel.com/posts/making-cel-22x-faster/) — full analysis
