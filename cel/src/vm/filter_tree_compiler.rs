@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 pub struct CompiledFilterTree {
     pub filter: Box<FilterNode>,
-    pub fast_eval: Option<Box<dyn Fn(&[i64], &[Arc<str>]) -> bool>>,
+    pub fast_eval: Box<dyn Fn(&[i64], &[std::sync::Arc<str>]) -> bool>,
     pub var_names: Vec<String>,
 }
 
@@ -203,6 +203,11 @@ pub fn compile_closure(node: &FilterNode) -> Option<Box<dyn Fn(&[i64], &[Arc<str
             let v: Arc<str> = Arc::from(val.as_str());
             Some(Box::new(move |_, strings| strings[i].as_ref() == v.as_ref()))
         }
+        FilterNode::NeStr { idx, val } => {
+            let i = *idx;
+            let v: Arc<str> = Arc::from(val.as_str());
+            Some(Box::new(move |_, strings| strings[i].as_ref() != v.as_ref()))
+        }
 
         // ── Set membership: int ──
         FilterNode::InIntLinear { idx, vals } => {
@@ -210,9 +215,10 @@ pub fn compile_closure(node: &FilterNode) -> Option<Box<dyn Fn(&[i64], &[Arc<str
             let v = vals.clone();
             Some(Box::new(move |ints, _| v.contains(&ints[i])))
         }
-        FilterNode::InIntHash { .. } => {
-            // Can't clone a HashSet cheaply — fall back
-            None
+        FilterNode::InIntHash { idx, set } => {
+            let i = *idx;
+            let set = set.clone();
+            Some(Box::new(move |ints, _| set.contains(&ints[i])))
         }
 
         // ── Set membership: str ──
@@ -224,7 +230,14 @@ pub fn compile_closure(node: &FilterNode) -> Option<Box<dyn Fn(&[i64], &[Arc<str
                 v.iter().any(|x| x == s)
             }))
         }
-        FilterNode::InStrHash { .. } => None,
+        FilterNode::InStrHash { idx, set } => {
+            let i = *idx;
+            let set = set.clone();
+            Some(Box::new(move |_, strings| {
+                let s: &str = strings[i].as_ref();
+                set.contains(s)
+            }))
+        }
 
         // ── String methods ──
         FilterNode::StartsWith { idx, prefix } => {
@@ -267,9 +280,23 @@ pub fn compile_closure(node: &FilterNode) -> Option<Box<dyn Fn(&[i64], &[Arc<str
                 false
             }))
         }
-        FilterNode::AhoContains { .. } => {
-            // AhoCorasick isn't Clone cheaply — fall back
-            None
+        FilterNode::AhoContains { idx, ac, min } => {
+            let i = *idx;
+            let ac = ac.clone();
+            let m = *min;
+            Some(Box::new(move |_, strings| {
+                let text = strings[i].as_bytes();
+                if m <= 1 { return ac.is_match(text); }
+                let mut matched = 0u64;
+                for mat in ac.find_iter(text) {
+                    let pid = mat.pattern().as_u64();
+                    if pid < 64 {
+                        matched |= 1u64 << pid;
+                        if matched.count_ones() as usize >= m { return true; }
+                    }
+                }
+                false
+            }))
         }
 
         // ── Logic combinators ──
@@ -333,22 +360,15 @@ pub fn compile_filter_tree_with_schema(
 ) -> Result<CompiledFilterTree, String> {
     let mut ctx = FilterCtx::with_schema(field_names);
     let filter = compile_expr(&mut ctx, &expr.expr)?;
-    let fast_eval = compile_closure(&filter);
-    Ok(CompiledFilterTree {
-        filter,
-        fast_eval,
-        var_names: ctx.var_names,
-    })
+    let fast_eval = compile_closure(&filter).expect("compile_closure must handle all FilterNode variants");
+    Ok(CompiledFilterTree { filter, fast_eval, var_names: ctx.var_names })
 }
 
 pub fn compile_filter_tree(expr: &Expression) -> Result<CompiledFilterTree, String> {
     let mut ctx = FilterCtx::new();
     let filter = compile_expr(&mut ctx, &expr.expr)?;
-    Ok(CompiledFilterTree {
-        filter,
-        fast_eval: None,
-        var_names: ctx.var_names,
-    })
+    let fast_eval = compile_closure(&filter).expect("compile_closure must handle all FilterNode variants");
+    Ok(CompiledFilterTree { filter, fast_eval, var_names: ctx.var_names })
 }
 
 struct FilterCtx {
@@ -809,11 +829,15 @@ fn try_compile_str_cmp(
         }
         _ => return None,
     };
-    if op != operators::EQUALS {
+    if op != operators::EQUALS && op != operators::NOT_EQUALS {
         return None;
     }
     let idx = ctx.var_idx(var_name);
-    Some(Box::new(FilterNode::EqStr { idx, val }))
+    match op {
+        operators::EQUALS => Some(Box::new(FilterNode::EqStr { idx, val })),
+        operators::NOT_EQUALS => Some(Box::new(FilterNode::NeStr { idx, val })),
+        _ => None,
+    }
 }
 
 fn try_compile_str_bool(

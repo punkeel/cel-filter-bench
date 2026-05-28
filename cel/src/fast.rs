@@ -336,20 +336,18 @@ impl std::fmt::Debug for EvalContext {
 /// compile time. Each [`Filter::eval`] call is a flat array traversal
 /// in the compiled filter tree — ~1–6 ns depending on pattern complexity.
 ///
-/// If an expression cannot be compiled to the filter tree (e.g., it's
-/// non-boolean or uses unsupported patterns like comprehensions), eval
-/// automatically falls back to the AST interpreter. This is transparent
-/// to the caller and only ~50× slower (still only ~200 ns).
+/// Every expression is compiled to the filter tree at construction time.
+/// If compilation fails, [`Filter::compile`] returns an error — no
+/// silent AST fallback.
 pub struct Filter {
-    tree: Option<CompiledFilterTree>,
+    tree: CompiledFilterTree,
     expression: Expression,
-    var_names: Vec<String>,
 }
 
 impl std::fmt::Debug for Filter {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Filter")
-            .field("var_names", &self.var_names)
+            .field("var_names", &self.tree.var_names)
             .finish()
     }
 }
@@ -358,7 +356,7 @@ impl Filter {
     /// Parse and compile a CEL expression against a [`Schema`].
     ///
     /// Field names are resolved to [`Schema`] indices at compile time.
-    /// Returns an error if parsing fails.
+    /// Returns an error if parsing or compilation fails.
     pub fn compile(source: &str, schema: &Schema) -> Result<Self, String> {
         let parser = crate::parser::Parser::default();
         let expression = parser.parse(source).map_err(|e| format!("{}", e))?;
@@ -366,74 +364,46 @@ impl Filter {
     }
 
     /// Create a Filter from a pre-parsed Expression.
+    ///
+    /// Returns an error if the expression cannot be compiled to the
+    /// filter tree. No silent AST fallback.
     pub fn from_expression(expression: Expression, schema: &Schema) -> Result<Self, String> {
         let field_names: Vec<&str> = schema.field_names();
         let tree = filter_tree_compiler::compile_filter_tree_with_schema(
             &expression,
             &field_names,
-        )
-        .ok();
-
-        let var_names = match &tree {
-            Some(t) => t.var_names.clone(),
-            None => expression
-                .references()
-                .variables()
-                .into_iter()
-                .map(|s| s.to_string())
-                .collect(),
-        };
-
-        Ok(Filter {
-            tree,
-            expression,
-            var_names,
-        })
+        )?;
+        Ok(Filter { tree, expression })
     }
 
     /// Evaluate the expression against a set of runtime values.
     ///
-    /// If the expression was compiled to a filter tree, this runs in
-    /// ~1–6 ns per call — just array reads. Otherwise it falls back
-    /// transparently to the AST interpreter (~200 ns).
+    /// Runs in ~1–6 ns per call — just array reads in the compiled
+    /// filter tree. Returns an error only on execution failure (e.g.
+    /// type mismatch), which should not happen when the Schema is
+    /// correctly used.
     #[inline(always)]
     pub fn eval(&self, ctx: &EvalContext) -> Result<bool, ExecutionError> {
-        if self.tree.is_some() {
-            Ok(self.eval_bool(ctx))
-        } else {
-            let mut map_ctx = crate::Context::default();
-            for (name, val) in self.var_names.iter().zip(ctx.as_slice().iter()) {
-                map_ctx.add_variable_from_value(name, val.clone());
-            }
-            match Value::resolve(&self.expression, &map_ctx) {
-                Ok(Value::Bool(b)) => Ok(b),
-                Ok(_) => Ok(false),
-                Err(e) => Err(e),
-            }
-        }
+        Ok(unsafe { self.eval_bool(ctx) })
     }
 
-    /// Evaluate and return a `bool` directly, without Result wrapping.
+    /// Evaluate and return a `bool` directly.
     ///
-    /// Same as [`eval`] but skips the `Result` allocation. Panics if
-    /// the filter tree was not compiled (use [`eval`] for fallback).
+    /// Uses the compiled closure dispatch: reads from pre-extracted `i64`
+    /// and `Arc<str>` arrays, skipping the `Value` enum entirely.
+    /// No FilterNode match, no vtable — just the captured closure.
     #[inline(always)]
     pub fn eval_bool(&self, ctx: &EvalContext) -> bool {
-        let tree = self.tree.as_ref().unwrap();
         // Safety: Schema guarantees all field indices are in-bounds,
         // all value types match, and typed arrays are populated.
         unsafe {
-            if let Some(fast) = &tree.fast_eval {
-                fast(ctx.ints(), ctx.strings())
-            } else {
-                tree.filter.eval_fast(ctx.as_slice())
-            }
+            (self.tree.fast_eval)(ctx.ints(), ctx.strings())
         }
     }
 
     /// Variable names referenced by this filter, in index order.
     /// Matches the schema indices used during compilation.
     pub fn variables(&self) -> &[String] {
-        &self.var_names
+        &self.tree.var_names
     }
 }

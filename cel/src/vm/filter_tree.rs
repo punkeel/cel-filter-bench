@@ -76,6 +76,33 @@ impl I64Expr {
             Self::ListLen(a) => a.len_unchecked(vars) as i64,
         }
     }
+
+    /// Fast eval using typed arrays — no Value enum access.
+    ///
+    /// # Safety
+    ///
+    /// Same as [`eval_fast`], but reads from pre-extracted typed arrays.
+    #[inline(always)]
+    pub unsafe fn eval_fast_typed(&self, ints: &[i64], strings: &[std::sync::Arc<str>]) -> i64 {
+        match self {
+            Self::Literal(v) => *v,
+            Self::Var(idx) => *ints.get_unchecked(*idx),
+            Self::Add(a, b) => a.eval_fast_typed(ints, strings).wrapping_add(b.eval_fast_typed(ints, strings)),
+            Self::Sub(a, b) => a.eval_fast_typed(ints, strings).wrapping_sub(b.eval_fast_typed(ints, strings)),
+            Self::Mul(a, b) => a.eval_fast_typed(ints, strings).wrapping_mul(b.eval_fast_typed(ints, strings)),
+            Self::Div(a, b) => {
+                let bv = b.eval_fast_typed(ints, strings);
+                if bv == 0 { 0 } else { a.eval_fast_typed(ints, strings).wrapping_div(bv) }
+            }
+            Self::Mod(a, b) => {
+                let bv = b.eval_fast_typed(ints, strings);
+                if bv == 0 { 0 } else { a.eval_fast_typed(ints, strings).wrapping_rem(bv) }
+            }
+            Self::Neg(a) => a.eval_fast_typed(ints, strings).wrapping_neg(),
+            Self::StrLen(s) => s.len_typed(strings) as i64,
+            Self::ListLen(_) => 0, // List length not available from typed arrays
+        }
+    }
 }
 
 /// A typed string expression that evaluates directly to `&str` (via reference to var storage).
@@ -149,6 +176,20 @@ impl StrExpr {
                 }
             }
             Self::Concat(a, b) => a.len_unchecked(vars) + b.len_unchecked(vars),
+        }
+    }
+
+    /// Fast length from typed string array — no Value enum access.
+    ///
+    /// # Safety
+    ///
+    /// Same as [`len_unchecked`], but reads from pre-extracted `Arc<str>` array.
+    #[inline(always)]
+    pub unsafe fn len_typed(&self, strings: &[std::sync::Arc<str>]) -> usize {
+        match self {
+            Self::Literal(s) => s.len(),
+            Self::Var(idx) => strings.get_unchecked(*idx).len(),
+            Self::Concat(a, b) => a.len_typed(strings) + b.len_typed(strings),
         }
     }
 }
@@ -244,6 +285,7 @@ pub enum FilterNode {
 
     // --- String comparison ---
     EqStr { idx: usize, val: String },
+    NeStr { idx: usize, val: String },
 
     // --- Set membership: int ---
     InIntLinear { idx: usize, vals: Vec<i64> },
@@ -393,6 +435,10 @@ impl FilterNode {
             // ── String comparison ──
             Self::EqStr { idx, val } => match &vars[*idx] {
                 Value::String(s) => &**s == val,
+                _ => false,
+            },
+            Self::NeStr { idx, val } => match &vars[*idx] {
+                Value::String(s) => &**s != val,
                 _ => false,
             },
 
@@ -677,6 +723,13 @@ impl FilterNode {
                     _ => std::hint::unreachable_unchecked(),
                 }
             }
+            Self::NeStr { idx, val } => {
+                let v = vars.get_unchecked(*idx);
+                match v {
+                    Value::String(s) => &**s != val,
+                    _ => std::hint::unreachable_unchecked(),
+                }
+            }
 
             // ── Set membership: int ──
             Self::InIntLinear { idx, vals } => {
@@ -874,6 +927,7 @@ impl FilterNode {
 
             // ── String comparison (direct Arc<str> access) ──
             Self::EqStr { idx, val } => strings.get_unchecked(*idx).as_ref() == val.as_str(),
+            Self::NeStr { idx, val } => strings.get_unchecked(*idx).as_ref() != val.as_str(),
 
             // ── Set membership: int ──
             Self::InIntLinear { idx, vals } => vals.contains(ints.get_unchecked(*idx)),
@@ -931,17 +985,13 @@ impl FilterNode {
                 false
             }
 
-            // ── I64Expr / other — fall back to vars path ──
-            Self::GeExpr { .. }
-            | Self::GtExpr { .. }
-            | Self::LeExpr { .. }
-            | Self::LtExpr { .. }
-            | Self::EqExpr { .. }
-            | Self::NeExpr { .. } => {
-                // These use I64Expr which needs the full Value enum
-                // This path is rarely hit for Schema-compiled expressions
-                core::hint::unreachable_unchecked()
-            }
+            // ── I64Expr comparisons (using typed eval) ──
+            Self::GeExpr { left, right } => left.eval_fast_typed(ints, strings) >= right.eval_fast_typed(ints, strings),
+            Self::GtExpr { left, right } => left.eval_fast_typed(ints, strings) > right.eval_fast_typed(ints, strings),
+            Self::LeExpr { left, right } => left.eval_fast_typed(ints, strings) <= right.eval_fast_typed(ints, strings),
+            Self::LtExpr { left, right } => left.eval_fast_typed(ints, strings) < right.eval_fast_typed(ints, strings),
+            Self::EqExpr { left, right } => left.eval_fast_typed(ints, strings) == right.eval_fast_typed(ints, strings),
+            Self::NeExpr { left, right } => left.eval_fast_typed(ints, strings) != right.eval_fast_typed(ints, strings),
 
             // ── Logic combinators (recursively call eval_fast_typed) ──
             Self::And(a, b) => a.eval_fast_typed(ints, strings) && b.eval_fast_typed(ints, strings),
