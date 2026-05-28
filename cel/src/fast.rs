@@ -276,6 +276,18 @@ impl EvalContext {
         &self.values
     }
 
+    /// Immutable access to the internal value array (used by closure_compiler).
+    #[inline]
+    pub(crate) fn values(&self) -> &[Value] {
+        &self.values
+    }
+
+    /// Mutable access to the internal value array (used by closure_compiler).
+    #[inline]
+    pub(crate) fn values_mut(&mut self) -> &mut [Value] {
+        &mut self.values
+    }
+
     /// Fast-access: read i64 value directly (no enum match).
     /// Only valid for fields declared as Int.
     #[inline]
@@ -386,7 +398,7 @@ impl Filter {
     /// Evaluate and return a `bool` directly.
     #[inline(always)]
     pub fn eval_bool(&self, ctx: &EvalContext) -> bool {
-        (self.tree.fast_eval)(ctx.ints(), ctx.strings())
+        self.tree.compiled.eval_bool(ctx.ints(), ctx.strings())
     }
 
     /// Variable names referenced by this filter, in index order.

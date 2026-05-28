@@ -999,6 +999,71 @@ impl FilterNode {
             Self::Not(inner) => !inner.eval_fast_typed(ints, strings),
         }
     }
+
+    /// Estimate the relative evaluation cost of this node.
+    /// Higher = more expensive. Used to reorder AND/OR for optimal short-circuit.
+    pub fn cost(&self) -> u8 {
+        match self {
+            // Tier 1: dirt cheap (int register read + compare)
+            Self::EqInt { .. } | Self::NeInt { .. } => 1,
+            Self::LtInt { .. } | Self::LeInt { .. } => 1,
+            Self::GtInt { .. } | Self::GeInt { .. } => 1,
+            Self::AddEq { .. } | Self::AddNe { .. } => 1,
+            Self::AddLt { .. } | Self::AddLe { .. } => 1,
+            Self::AddGt { .. } | Self::AddGe { .. } => 1,
+            Self::SubEq { .. } | Self::SubNe { .. } => 1,
+            Self::SubLt { .. } | Self::SubLe { .. } => 1,
+            Self::SubGt { .. } | Self::SubGe { .. } => 1,
+            Self::MulEq { .. } | Self::MulNe { .. } => 1,
+            Self::MulLt { .. } | Self::MulLe { .. } => 1,
+            Self::MulGt { .. } | Self::MulGe { .. } => 1,
+            // I64Expr comparisons — still cheap, slight arithmetic overhead
+            Self::GeExpr { .. } | Self::GtExpr { .. } => 2,
+            Self::LeExpr { .. } | Self::LtExpr { .. } => 2,
+            Self::EqExpr { .. } | Self::NeExpr { .. } => 2,
+
+            // Tier 2: cheap (string compare, small set scan)
+            Self::EqStr { .. } | Self::NeStr { .. } => 5,
+            Self::InIntLinear { .. } => 8,
+            Self::InIntHash { .. } => 4,
+            Self::InStrLinear { .. } => 15,
+            Self::InStrHash { .. } => 8,
+
+            // Tier 3: medium (string prefix/suffix scan)
+            Self::StartsWith { .. } | Self::EndsWith { .. } => 8,
+            Self::Contains { .. } => 15,
+
+            // Tier 4: expensive
+            Self::Matches { .. } => 50,
+            Self::ContainsAny { .. } => 35,
+            Self::AhoContains { .. } => 40,
+
+            // Recursive: sum of children
+            Self::And(a, b) | Self::Or(a, b) => a.cost().saturating_add(b.cost()),
+            Self::Not(inner) => inner.cost(),
+        }
+    }
+
+    /// Reorder AND/OR branches so cheaper expression evaluates first.
+    /// Maximizes short-circuit benefit: AND skips right if left is false,
+    /// OR skips right if left is true — so the cheap check should go first.
+    pub fn optimize_order(&mut self) {
+        match self {
+            Self::And(ref mut a, ref mut b) | Self::Or(ref mut a, ref mut b) => {
+                // Recurse first
+                a.optimize_order();
+                b.optimize_order();
+                // Then swap if right is cheaper than left
+                if a.cost() > b.cost() {
+                    std::mem::swap(a, b);
+                }
+            }
+            Self::Not(ref mut inner) => {
+                inner.optimize_order();
+            }
+            _ => {}
+        }
+    }
 }
 
 // ---------- Batch / ruleset evaluation ----------
@@ -1044,9 +1109,7 @@ impl SmartBatch {
         let mut with_cost: Vec<_> = filters
             .into_iter()
             .map(|(f, name)| {
-                // rough cost: 1 for int eq, 2 for str eq, 5 for contains, etc.
-                // We could make this richer with a cost() method.
-                let cost = 1u8;
+                let cost = f.cost();
                 (f, name, cost)
             })
             .collect();

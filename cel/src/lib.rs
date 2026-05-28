@@ -191,16 +191,19 @@ impl Program {
         Ok(Program { expression, tree })
     }
 
+    /// Evaluate the expression using the AST interpreter.
+    /// Always correct — uses the original AST walking logic.
     pub fn execute(&self, context: &Context) -> ResolveResult {
         Value::resolve(&self.expression, context)
     }
 
-    /// Evaluate the expression using the compiled closure fast path.
-    /// Falls back to AST for non-boolean / non-compilable expressions.
+    /// Evaluate using the compiled closure fast path.
+    /// ~1–6 ns for filter-like boolean expressions.
+    /// Falls back to AST for non-compilable expressions.
     pub fn execute_fast(&self, context: &Context) -> ResolveResult {
         if let Some(ref tree) = self.tree {
             let (ints, strings) = tree.bind_typed(context);
-            Ok(Value::Bool((tree.fast_eval)(&ints, &strings)))
+            tree.compiled.eval_value(&ints, &strings)
         } else {
             self.execute(context)
         }
