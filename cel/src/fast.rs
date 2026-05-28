@@ -210,7 +210,6 @@ impl EvalContext {
     #[inline]
     pub fn set_i64(&mut self, field: Field, val: i64) {
         let idx = field.0 as usize;
-        self.values[idx] = Value::Int(val);
         self.ints[idx] = val;
     }
 
@@ -239,7 +238,6 @@ impl EvalContext {
     pub fn set_str(&mut self, field: Field, val: &str) {
         let idx = field.0 as usize;
         let arc = self.intern(val);
-        self.values[idx] = Value::String(Arc::clone(&arc));
         self.strings[idx] = arc;
     }
 
@@ -249,7 +247,6 @@ impl EvalContext {
     pub fn set_string(&mut self, field: Field, val: String) {
         let idx = field.0 as usize;
         let arc = self.intern(val.as_str());
-        self.values[idx] = Value::String(Arc::clone(&arc));
         self.strings[idx] = arc;
     }
 
@@ -341,7 +338,6 @@ impl std::fmt::Debug for EvalContext {
 /// silent AST fallback.
 pub struct Filter {
     tree: CompiledFilterTree,
-    expression: Expression,
 }
 
 impl std::fmt::Debug for Filter {
@@ -373,7 +369,7 @@ impl Filter {
             &expression,
             &field_names,
         )?;
-        Ok(Filter { tree, expression })
+        Ok(Filter { tree })
     }
 
     /// Evaluate the expression against a set of runtime values.
@@ -384,21 +380,13 @@ impl Filter {
     /// correctly used.
     #[inline(always)]
     pub fn eval(&self, ctx: &EvalContext) -> Result<bool, ExecutionError> {
-        Ok(unsafe { self.eval_bool(ctx) })
+        Ok(self.eval_bool(ctx))
     }
 
     /// Evaluate and return a `bool` directly.
-    ///
-    /// Uses the compiled closure dispatch: reads from pre-extracted `i64`
-    /// and `Arc<str>` arrays, skipping the `Value` enum entirely.
-    /// No FilterNode match, no vtable — just the captured closure.
     #[inline(always)]
     pub fn eval_bool(&self, ctx: &EvalContext) -> bool {
-        // Safety: Schema guarantees all field indices are in-bounds,
-        // all value types match, and typed arrays are populated.
-        unsafe {
-            (self.tree.fast_eval)(ctx.ints(), ctx.strings())
-        }
+        (self.tree.fast_eval)(ctx.ints(), ctx.strings())
     }
 
     /// Variable names referenced by this filter, in index order.
