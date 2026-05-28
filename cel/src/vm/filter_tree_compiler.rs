@@ -5,10 +5,21 @@ use crate::Expression;
 use std::collections::HashMap;
 use std::sync::Arc;
 
+use std::fmt;
+
 pub struct CompiledFilterTree {
     pub filter: Box<FilterNode>,
     pub fast_eval: Box<dyn Fn(&[i64], &[std::sync::Arc<str>]) -> bool>,
     pub var_names: Vec<String>,
+}
+
+impl fmt::Debug for CompiledFilterTree {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CompiledFilterTree")
+            .field("filter", &self.filter)
+            .field("var_names", &self.var_names)
+            .finish()
+    }
 }
 
 impl CompiledFilterTree {
@@ -25,6 +36,43 @@ impl CompiledFilterTree {
                     .unwrap_or(crate::objects::Value::Null)
             })
             .collect()
+    }
+
+    /// Extract typed arrays from a Context for use with fast_eval.
+    /// Returns (ints, strings) in variable index order.
+    pub fn bind_typed(&self, ctx: &crate::Context) -> (Vec<i64>, Vec<std::sync::Arc<str>>) {
+        use crate::common::types::{CelInt, CelString};
+        use crate::common::value::Val;
+        let mut ints = Vec::with_capacity(self.var_names.len());
+        let mut strings = Vec::with_capacity(self.var_names.len());
+        for name in &self.var_names {
+            match ctx.get_variable(name) {
+                Some(cow) => {
+                    let v: &dyn Val = cow.as_ref();
+                    match v.get_type().kind() {
+                        crate::common::types::Kind::Int => {
+                            let i = *v.downcast_ref::<CelInt>().unwrap().inner();
+                            ints.push(i);
+                            strings.push(std::sync::Arc::from(""));
+                        }
+                        crate::common::types::Kind::String => {
+                            let s = v.downcast_ref::<CelString>().unwrap().inner();
+                            ints.push(0);
+                            strings.push(std::sync::Arc::from(s));
+                        }
+                        _ => {
+                            ints.push(0);
+                            strings.push(std::sync::Arc::from(""));
+                        }
+                    }
+                }
+                None => {
+                    ints.push(0);
+                    strings.push(std::sync::Arc::from(""));
+                }
+            }
+        }
+        (ints, strings)
     }
 }
 

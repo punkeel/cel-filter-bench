@@ -168,14 +168,15 @@ impl ExecutionError {
 #[derive(Debug)]
 pub struct Program {
     expression: Expression,
+    tree: Option<vm::filter_tree_compiler::CompiledFilterTree>,
 }
 
 impl Program {
     pub fn compile(source: &str) -> Result<Program, ParseErrors> {
         let parser = Parser::default();
-        parser
-            .parse(source)
-            .map(|expression| Program { expression })
+        let expression = parser.parse(source)?;
+        let tree = vm::compile_filter_tree(&expression).ok();
+        Ok(Program { expression, tree })
     }
 
     /// Compile and resolve function handles using the given environment.
@@ -186,29 +187,28 @@ impl Program {
         let mut expression = parser.parse(source)?;
         let resolver = crate::function_handle::FunctionResolver::new(env);
         crate::function_handle::resolve_ast(&mut expression, &resolver);
-        Ok(Program { expression })
+        let tree = vm::compile_filter_tree(&expression).ok();
+        Ok(Program { expression, tree })
     }
 
     pub fn execute(&self, context: &Context) -> ResolveResult {
         Value::resolve(&self.expression, context)
     }
 
-    /// Evaluate the expression, trying the compiled filter tree first
-    /// for boolean expressions, then falling back to the AST interpreter.
+    /// Evaluate the expression using the compiled closure fast path.
+    /// Falls back to AST for non-boolean / non-compilable expressions.
     pub fn execute_fast(&self, context: &Context) -> ResolveResult {
-        if let Ok(compiled) = vm::compile_filter_tree(&self.expression) {
-            let vars = compiled.bind_vars(context);
-            // Safety: bind_vars extracts values from the context with correct types.
-            Ok(Value::Bool(unsafe { compiled.filter.eval_fast(&vars) }))
+        if let Some(ref tree) = self.tree {
+            let (ints, strings) = tree.bind_typed(context);
+            Ok(Value::Bool((tree.fast_eval)(&ints, &strings)))
         } else {
             self.execute(context)
         }
     }
 
-    /// Compile the expression into a filter tree for fast boolean evaluation.
-    /// Returns None if the expression can't be compiled to a tree (e.g. non-boolean).
-    pub fn compile_tree(&self) -> Option<vm::filter_tree_compiler::CompiledFilterTree> {
-        vm::compile_filter_tree(&self.expression).ok()
+    /// Returns the compiled filter tree, if the expression compiles.
+    pub fn compile_tree(&self) -> Option<&vm::filter_tree_compiler::CompiledFilterTree> {
+        self.tree.as_ref()
     }
 
     /// Returns the variables and functions referenced by the CEL program
