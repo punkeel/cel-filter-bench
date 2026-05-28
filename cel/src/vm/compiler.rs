@@ -50,6 +50,69 @@ use std::sync::Arc;
 /// a [`Value`] or an [`ExecutionError`].
 pub type ValueClosure = Box<dyn Fn(&Context) -> Result<Value, ExecutionError>>;
 
+/// Pre‑resolved function: takes `&[Value]`, returns `Result<Value, ExecutionError>`.
+/// Used by [`FnTable`] for compile‑time function dispatch.
+pub type RawFunction = Arc<dyn Fn(&[Value]) -> Result<Value, ExecutionError> + Send + Sync>;
+
+/// Table of pre‑resolved functions for compile‑time dispatch.
+///
+/// When provided to [`compile_expression_with_fns`], functions in this table
+/// are resolved at compile time — no runtime HashMap lookup, `to_cow()`,
+/// or `FunctionContext` allocation.  Matches the wirefilter architecture
+/// where functions are resolved at compile time and stored as direct
+/// references in the compiled closure.
+#[derive(Clone, Default)]
+pub struct FnTable {
+    funcs: HashMap<String, RawFunction>,
+}
+
+impl FnTable {
+    pub fn new() -> Self {
+        Self {
+            funcs: HashMap::new(),
+        }
+    }
+
+    /// Insert a function by name.
+    pub fn insert(&mut self, name: &str, f: RawFunction) {
+        self.funcs.insert(name.to_string(), f);
+    }
+
+    /// Look up a function by name.
+    pub fn get(&self, name: &str) -> Option<&RawFunction> {
+        self.funcs.get(name)
+    }
+}
+
+/// Result of compiling a sub‑expression — either a compile‑time known
+/// [`Value`] or a runtime [`ValueClosure`].
+///
+/// Used by [`compile_operand`] to avoid boxing trivial literals as
+/// separate closures, eliminating one `Box<dyn Fn>` vtable call per
+/// literal sub‑expression at evaluation time.
+enum CompiledExprRes {
+    Const(Value),
+    Dyn(ValueClosure),
+}
+
+/// Compile a parsed expression into a closure, with an optional function
+/// table for compile‑time function resolution.
+///
+/// `reserved_names` can be supplied to pre‑assign variable names for
+/// external binding — typically used by the Schema/fast‑path pipeline.
+///
+/// `fn_table` provides pre‑resolved user‑defined functions that skip
+/// runtime `ctx.get_function()` lookups and `FunctionContext` allocation.
+pub fn compile_expression_with_fns(
+    expr: &Expression,
+    reserved_names: &[&str],
+    fn_table: Option<&FnTable>,
+) -> ValueClosure {
+    let owned: Vec<String> = reserved_names.iter().map(|s| s.to_string()).collect();
+    let reserved: Vec<&str> = owned.iter().map(|s| s.as_str()).collect();
+    compile_expr_impl(&reserved, &expr.expr, fn_table)
+}
+
 /// Compile a parsed expression into a closure.
 ///
 /// `reserved_names` can be supplied to pre-assign variable names for
@@ -59,31 +122,33 @@ pub type ValueClosure = Box<dyn Fn(&Context) -> Result<Value, ExecutionError>>;
 /// The returned closure captures **everything** needed for evaluation.
 /// It is `'static` and can be sent across threads.
 pub fn compile_expression(expr: &Expression, reserved_names: &[&str]) -> ValueClosure {
-    let owned: Vec<String> = reserved_names.iter().map(|s| s.to_string()).collect();
-    let reserved: Vec<&str> = owned.iter().map(|s| s.as_str()).collect();
-    compile_expr(&reserved, &expr.expr)
+    compile_expression_with_fns(expr, reserved_names, None)
 }
 
 // ─── Entry point — compile a single Expr node ──────────────────────────
 
-fn compile_expr(reserved: &[&str], expr: &Expr) -> ValueClosure {
+fn compile_expr_impl(reserved: &[&str], expr: &Expr, fn_table: Option<&FnTable>) -> ValueClosure {
     match expr {
         Expr::Literal(lit) => compile_literal(lit),
         Expr::Ident(name) => compile_ident(name),
-        Expr::Select(sel) => compile_select(sel, reserved),
-        Expr::Call(call) => compile_call(call, reserved),
-        Expr::List(list) => compile_list(list, reserved),
-        Expr::Map(map) => compile_map(map, reserved),
-        Expr::Comprehension(comp) => compile_comprehension(comp, reserved),
-        Expr::Struct(strct) => compile_struct(strct, reserved),
+        Expr::Select(sel) => compile_select(sel, reserved, fn_table),
+        Expr::Call(call) => compile_call(call, reserved, fn_table),
+        Expr::List(list) => compile_list(list, reserved, fn_table),
+        Expr::Map(map) => compile_map(map, reserved, fn_table),
+        Expr::Comprehension(comp) => compile_comprehension(comp, reserved, fn_table),
+        Expr::Struct(strct) => compile_struct(strct, reserved, fn_table),
         Expr::Unspecified => Box::new(|_| Ok(Value::Null)),
     }
 }
 
+fn compile_expr(reserved: &[&str], expr: &Expr) -> ValueClosure {
+    compile_expr_impl(reserved, expr, None)
+}
+
 /// Helper: compile a list of `IdedExpr` arguments into closures.
-fn compile_arg_list<'a>(reserved: &[&str], args: &[IdedExpr]) -> Vec<ValueClosure> {
+fn compile_arg_list(reserved: &[&str], args: &[IdedExpr], fn_table: Option<&FnTable>) -> Vec<ValueClosure> {
     args.iter()
-        .map(|a| compile_expr(reserved, &a.expr))
+        .map(|a| compile_expr_impl(reserved, &a.expr, fn_table))
         .collect()
 }
 
@@ -132,6 +197,43 @@ fn compile_literal(lit: &LiteralValue) -> ValueClosure {
     }
 }
 
+// ─── Operand helpers (literal inlining) ─────────────────────────────────
+
+/// Convert a [`LiteralValue`] to a [`Value`] at compile time.
+fn lit_to_value(lit: &LiteralValue) -> Value {
+    match lit {
+        LiteralValue::Int(i) => Value::Int(*i.inner()),
+        LiteralValue::UInt(u) => Value::UInt(*u.inner()),
+        LiteralValue::Double(f) => Value::Float(*f.inner()),
+        LiteralValue::String(s) => Value::String(Arc::from(s.inner().to_string())),
+        LiteralValue::Bytes(b) => Value::Bytes(Arc::new(b.inner().to_vec())),
+        LiteralValue::Boolean(b) => Value::Bool(*b.inner()),
+        LiteralValue::Null => Value::Null,
+    }
+}
+
+/// Compile a sub‑expression, detecting trivial literals to avoid boxing
+/// them as separate `Box<dyn Fn>` closures.
+///
+/// Returns [`CompiledExprRes::Const`] for literals (no closure dispatch)
+/// and [`CompiledExprRes::Dyn`] for everything else.
+fn compile_operand(reserved: &[&str], expr: &Expr, fn_table: Option<&FnTable>) -> CompiledExprRes {
+    match expr {
+        Expr::Literal(lit) => CompiledExprRes::Const(lit_to_value(lit)),
+        _ => CompiledExprRes::Dyn(compile_expr_impl(reserved, expr, fn_table)),
+    }
+}
+
+/// Evaluate a [`CompiledExprRes`] at runtime — returns a constant value
+/// immediately or calls the closure.
+#[inline(always)]
+fn eval_operand(op: &CompiledExprRes, ctx: &Context) -> Result<Value, ExecutionError> {
+    match op {
+        CompiledExprRes::Const(v) => Ok(v.clone()),
+        CompiledExprRes::Dyn(f) => f(ctx),
+    }
+}
+
 // ─── Identifiers ───────────────────────────────────────────────────────
 
 fn compile_ident(name: &str) -> ValueClosure {
@@ -146,8 +248,8 @@ fn compile_ident(name: &str) -> ValueClosure {
 
 // ─── Member access (Select) ────────────────────────────────────────────
 
-fn compile_select(sel: &SelectExpr, reserved: &[&str]) -> ValueClosure {
-    let operand_fn = compile_expr(reserved, &sel.operand.expr);
+fn compile_select(sel: &SelectExpr, reserved: &[&str], fn_table: Option<&FnTable>) -> ValueClosure {
+    let operand_fn = compile_expr_impl(reserved, &sel.operand.expr, fn_table);
     let field = sel.field.clone();
     let is_test = sel.test;
 
@@ -175,7 +277,7 @@ fn compile_select(sel: &SelectExpr, reserved: &[&str]) -> ValueClosure {
 
 // ─── Call / function dispatch ──────────────────────────────────────────
 
-fn compile_call(call: &crate::common::ast::CallExpr, reserved: &[&str]) -> ValueClosure {
+fn compile_call(call: &crate::common::ast::CallExpr, reserved: &[&str], fn_table: Option<&FnTable>) -> ValueClosure {
     let name_str = call.func_name.clone();
     let name = name_str.as_str();
     let arity = call.args.len();
@@ -242,14 +344,14 @@ fn compile_call(call: &crate::common::ast::CallExpr, reserved: &[&str]) -> Value
     if arity == 2 {
         match name {
             operators::LOGICAL_OR => {
-                let left = compile_expr(reserved, &call.args[0].expr);
-                let right = compile_expr(reserved, &call.args[1].expr);
+                let left = compile_operand(reserved, &call.args[0].expr, fn_table);
+                let right = compile_operand(reserved, &call.args[1].expr, fn_table);
                 return Box::new(move |ctx| {
-                    let l = left(ctx)?;
+                    let l = eval_operand(&left, ctx)?;
                     if let Value::Bool(true) = l {
                         return Ok(Value::Bool(true));
                     }
-                    let r = right(ctx)?;
+                    let r = eval_operand(&right, ctx)?;
                     match (l, r) {
                         (Value::Bool(false), Value::Bool(b)) => Ok(Value::Bool(b)),
                         (Value::Bool(_), Value::Bool(b)) => Ok(Value::Bool(b)),
@@ -258,14 +360,14 @@ fn compile_call(call: &crate::common::ast::CallExpr, reserved: &[&str]) -> Value
                 });
             }
             operators::LOGICAL_AND => {
-                let left = compile_expr(reserved, &call.args[0].expr);
-                let right = compile_expr(reserved, &call.args[1].expr);
+                let left = compile_operand(reserved, &call.args[0].expr, fn_table);
+                let right = compile_operand(reserved, &call.args[1].expr, fn_table);
                 return Box::new(move |ctx| {
-                    let l = left(ctx)?;
+                    let l = eval_operand(&left, ctx)?;
                     if let Value::Bool(false) = l {
                         return Ok(Value::Bool(false));
                     }
-                    let r = right(ctx)?;
+                    let r = eval_operand(&right, ctx)?;
                     match (l, r) {
                         (Value::Bool(true), Value::Bool(b)) => Ok(Value::Bool(b)),
                         (Value::Bool(_), Value::Bool(b)) => Ok(Value::Bool(b)),
@@ -276,28 +378,28 @@ fn compile_call(call: &crate::common::ast::CallExpr, reserved: &[&str]) -> Value
             _ => {}
         }
 
-        let lhs_fn = compile_expr(reserved, &call.args[0].expr);
-        let rhs_fn = compile_expr(reserved, &call.args[1].expr);
+        let lhs = compile_operand(reserved, &call.args[0].expr, fn_table);
+        let rhs = compile_operand(reserved, &call.args[1].expr, fn_table);
 
         match name {
             operators::EQUALS => {
                 return Box::new(move |ctx| {
-                    let lhs = lhs_fn(ctx)?;
-                    let rhs = rhs_fn(ctx)?;
+                    let lhs = eval_operand(&lhs, ctx)?;
+                    let rhs = eval_operand(&rhs, ctx)?;
                     Ok(Value::Bool(lhs == rhs))
                 });
             }
             operators::NOT_EQUALS => {
                 return Box::new(move |ctx| {
-                    let lhs = lhs_fn(ctx)?;
-                    let rhs = rhs_fn(ctx)?;
+                    let lhs = eval_operand(&lhs, ctx)?;
+                    let rhs = eval_operand(&rhs, ctx)?;
                     Ok(Value::Bool(lhs != rhs))
                 });
             }
             operators::LESS => {
                 return Box::new(move |ctx| {
-                    let lhs = lhs_fn(ctx)?;
-                    let rhs = rhs_fn(ctx)?;
+                    let lhs = eval_operand(&lhs, ctx)?;
+                    let rhs = eval_operand(&rhs, ctx)?;
                     let result = match (&lhs, &rhs) {
                         (Value::Int(l), Value::Int(r)) => l < r,
                         (Value::UInt(l), Value::UInt(r)) => l < r,
@@ -319,8 +421,8 @@ fn compile_call(call: &crate::common::ast::CallExpr, reserved: &[&str]) -> Value
             }
             operators::LESS_EQUALS => {
                 return Box::new(move |ctx| {
-                    let lhs = lhs_fn(ctx)?;
-                    let rhs = rhs_fn(ctx)?;
+                    let lhs = eval_operand(&lhs, ctx)?;
+                    let rhs = eval_operand(&rhs, ctx)?;
                     let result = match (&lhs, &rhs) {
                         (Value::Int(l), Value::Int(r)) => l <= r,
                         (Value::UInt(l), Value::UInt(r)) => l <= r,
@@ -342,8 +444,8 @@ fn compile_call(call: &crate::common::ast::CallExpr, reserved: &[&str]) -> Value
             }
             operators::GREATER => {
                 return Box::new(move |ctx| {
-                    let lhs = lhs_fn(ctx)?;
-                    let rhs = rhs_fn(ctx)?;
+                    let lhs = eval_operand(&lhs, ctx)?;
+                    let rhs = eval_operand(&rhs, ctx)?;
                     let result = match (&lhs, &rhs) {
                         (Value::Int(l), Value::Int(r)) => l > r,
                         (Value::UInt(l), Value::UInt(r)) => l > r,
@@ -365,8 +467,8 @@ fn compile_call(call: &crate::common::ast::CallExpr, reserved: &[&str]) -> Value
             }
             operators::GREATER_EQUALS => {
                 return Box::new(move |ctx| {
-                    let lhs = lhs_fn(ctx)?;
-                    let rhs = rhs_fn(ctx)?;
+                    let lhs = eval_operand(&lhs, ctx)?;
+                    let rhs = eval_operand(&rhs, ctx)?;
                     let result = match (&lhs, &rhs) {
                         (Value::Int(l), Value::Int(r)) => l >= r,
                         (Value::UInt(l), Value::UInt(r)) => l >= r,
@@ -388,8 +490,8 @@ fn compile_call(call: &crate::common::ast::CallExpr, reserved: &[&str]) -> Value
             }
             operators::ADD => {
                 return Box::new(move |ctx| {
-                    let lhs = lhs_fn(ctx)?;
-                    let rhs = rhs_fn(ctx)?;
+                    let lhs = eval_operand(&lhs, ctx)?;
+                    let rhs = eval_operand(&rhs, ctx)?;
                     match (&lhs, &rhs) {
                         (Value::Int(l), Value::Int(r)) => {
                             let res = l
@@ -447,8 +549,8 @@ fn compile_call(call: &crate::common::ast::CallExpr, reserved: &[&str]) -> Value
             }
             operators::SUBSTRACT => {
                 return Box::new(move |ctx| {
-                    let lhs = lhs_fn(ctx)?;
-                    let rhs = rhs_fn(ctx)?;
+                    let lhs = eval_operand(&lhs, ctx)?;
+                    let rhs = eval_operand(&rhs, ctx)?;
                     match (&lhs, &rhs) {
                         (Value::Int(l), Value::Int(r)) => {
                             let res = l
@@ -493,8 +595,8 @@ fn compile_call(call: &crate::common::ast::CallExpr, reserved: &[&str]) -> Value
             }
             operators::MULTIPLY => {
                 return Box::new(move |ctx| {
-                    let lhs = lhs_fn(ctx)?;
-                    let rhs = rhs_fn(ctx)?;
+                    let lhs = eval_operand(&lhs, ctx)?;
+                    let rhs = eval_operand(&rhs, ctx)?;
                     match (&lhs, &rhs) {
                         (Value::Int(l), Value::Int(r)) => {
                             let res = l
@@ -527,8 +629,8 @@ fn compile_call(call: &crate::common::ast::CallExpr, reserved: &[&str]) -> Value
             }
             operators::DIVIDE => {
                 return Box::new(move |ctx| {
-                    let lhs = lhs_fn(ctx)?;
-                    let rhs = rhs_fn(ctx)?;
+                    let lhs = eval_operand(&lhs, ctx)?;
+                    let rhs = eval_operand(&rhs, ctx)?;
                     match (&lhs, &rhs) {
                         (Value::Int(_), Value::Int(0)) => {
                             Err(ExecutionError::DivisionByZero(lhs))
@@ -557,8 +659,8 @@ fn compile_call(call: &crate::common::ast::CallExpr, reserved: &[&str]) -> Value
             }
             operators::MODULO => {
                 return Box::new(move |ctx| {
-                    let lhs = lhs_fn(ctx)?;
-                    let rhs = rhs_fn(ctx)?;
+                    let lhs = eval_operand(&lhs, ctx)?;
+                    let rhs = eval_operand(&rhs, ctx)?;
                     match (&lhs, &rhs) {
                         (Value::Int(_), Value::Int(0)) => {
                             Err(ExecutionError::RemainderByZero(lhs))
@@ -586,8 +688,8 @@ fn compile_call(call: &crate::common::ast::CallExpr, reserved: &[&str]) -> Value
             }
             operators::IN => {
                 return Box::new(move |ctx| {
-                    let lhs = lhs_fn(ctx)?;
-                    let rhs = rhs_fn(ctx)?;
+                    let lhs = eval_operand(&lhs, ctx)?;
+                    let rhs = eval_operand(&rhs, ctx)?;
                     match &rhs {
                         Value::List(list) => Ok(Value::Bool(list.contains(&lhs))),
                         Value::Map(map) => {
@@ -617,8 +719,8 @@ fn compile_call(call: &crate::common::ast::CallExpr, reserved: &[&str]) -> Value
             operators::INDEX | operators::OPT_INDEX => {
                 let is_optional_op = name == operators::OPT_INDEX;
                 return Box::new(move |ctx| {
-                    let container = lhs_fn(ctx)?;
-                    let index = rhs_fn(ctx)?;
+                    let container = eval_operand(&lhs, ctx)?;
+                    let index = eval_operand(&rhs, ctx)?;
 
                     let (container, is_opt) = match container {
                         Value::Opaque(ref opaque) => {
@@ -688,8 +790,8 @@ fn compile_call(call: &crate::common::ast::CallExpr, reserved: &[&str]) -> Value
             }
             operators::OPT_SELECT => {
                 return Box::new(move |ctx| {
-                    let operand = lhs_fn(ctx)?;
-                    let field_val = rhs_fn(ctx)?;
+                    let operand = eval_operand(&lhs, ctx)?;
+                    let field_val = eval_operand(&rhs, ctx)?;
                     let field_str = match &field_val {
                         Value::String(s) => s.clone(),
                         _ => {
@@ -741,12 +843,26 @@ fn compile_call(call: &crate::common::ast::CallExpr, reserved: &[&str]) -> Value
 
     // ── General function dispatch (non-operator) ──
 
-    let arg_fns = compile_arg_list(reserved, &call.args);
+    let arg_fns = compile_arg_list(reserved, &call.args, fn_table);
     let func_name = call.func_name.clone();
     let resolved_op = call.resolved_op;
 
     match &call.target {
         None => {
+            // ── FnTable fast path ──
+            if let Some(table) = fn_table {
+                if let Some(func) = table.get(&func_name) {
+                    let func = Arc::clone(func);
+                    return Box::new(move |ctx| {
+                        let mut args = Vec::with_capacity(arg_fns.len());
+                        for arg_fn in &arg_fns {
+                            args.push(arg_fn(ctx)?);
+                        }
+                        func(&args)
+                    });
+                }
+            }
+
             if let Some(op) = resolved_op {
                 return Box::new(move |ctx| {
                     let mut args = Vec::with_capacity(arg_fns.len());
@@ -894,11 +1010,12 @@ fn compile_call(call: &crate::common::ast::CallExpr, reserved: &[&str]) -> Value
 fn compile_list(
     list: &crate::common::ast::ListExpr,
     reserved: &[&str],
+    fn_table: Option<&FnTable>,
 ) -> ValueClosure {
     let elem_fns: Vec<ValueClosure> = list
         .elements
         .iter()
-        .map(|e| compile_expr(reserved, &e.expr))
+        .map(|e| compile_expr_impl(reserved, &e.expr, fn_table))
         .collect();
     let optional_indices = list.optional_indices.clone();
 
@@ -929,13 +1046,14 @@ fn compile_list(
 fn compile_map(
     map: &crate::common::ast::MapExpr,
     reserved: &[&str],
+    fn_table: Option<&FnTable>,
 ) -> ValueClosure {
     let mut key_val_pairs: Vec<(ValueClosure, ValueClosure, bool)> = Vec::new();
     for entry in &map.entries {
         match &entry.expr {
             EntryExpr::MapEntry(e) => {
-                let key_fn = compile_expr(reserved, &e.key.expr);
-                let val_fn = compile_expr(reserved, &e.value.expr);
+                let key_fn = compile_expr_impl(reserved, &e.key.expr, fn_table);
+                let val_fn = compile_expr_impl(reserved, &e.value.expr, fn_table);
                 key_val_pairs.push((key_fn, val_fn, e.optional));
             }
             EntryExpr::StructField(_) => {}
@@ -979,13 +1097,14 @@ fn compile_map(
 fn compile_comprehension(
     comp: &crate::common::ast::ComprehensionExpr,
     reserved: &[&str],
+    fn_table: Option<&FnTable>,
 ) -> ValueClosure {
     let iter_var = comp.iter_var.clone();
     let iter_var2 = comp.iter_var2.clone();
     let accu_var = comp.accu_var.clone();
 
-    let iter_range_fn = compile_expr(reserved, &comp.iter_range.expr);
-    let accu_init_fn = compile_expr(reserved, &comp.accu_init.expr);
+    let iter_range_fn = compile_expr_impl(reserved, &comp.iter_range.expr, fn_table);
+    let accu_init_fn = compile_expr_impl(reserved, &comp.accu_init.expr, fn_table);
 
     let loop_cond_expr = comp.loop_cond.expr.clone();
     let loop_step_expr = comp.loop_step.expr.clone();
@@ -1075,6 +1194,7 @@ fn compile_comprehension(
 fn compile_struct(
     strct: &crate::common::ast::StructExpr,
     _reserved: &[&str],
+    _fn_table: Option<&FnTable>,
 ) -> ValueClosure {
     let type_name = strct.type_name.clone();
     let _entries = strct.entries.clone();
@@ -1091,6 +1211,7 @@ fn compile_struct(
 fn compile_struct(
     strct: &crate::common::ast::StructExpr,
     _reserved: &[&str],
+    _fn_table: Option<&FnTable>,
 ) -> ValueClosure {
     let name = strct.type_name.clone();
     Box::new(move |_| {

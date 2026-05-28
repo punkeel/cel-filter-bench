@@ -1,4 +1,4 @@
-pub(crate) mod compiler;
+pub mod compiler;
 pub(crate) mod filter_tree;
 pub(crate) mod filter_tree_compiler;
 
